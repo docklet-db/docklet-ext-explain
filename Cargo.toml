@@ -1,0 +1,23 @@
+[package]
+name = "docklet-ext-explain"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Optional visual EXPLAIN plan tree and slow-query diagnostics extension for Docklet"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "docklet-ext-explain"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
