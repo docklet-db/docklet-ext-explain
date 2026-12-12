@@ -129,6 +129,8 @@ fn classify_risk(op: &str, target: Option<&str>, extra: &[String]) -> Option<Ris
         || upper == "SEQ SCAN"
         || upper.starts_with("SEQ SCAN ")
         || upper == "ALL"
+        || upper.contains("TABLE SCAN")
+        || upper.contains("CLUSTERED INDEX SCAN")
         || (upper.starts_with("SCAN ") && !upper.contains("INDEX") && !upper.contains("SUBQUERY"))
     {
         return Some(RiskAlert {
@@ -138,7 +140,12 @@ fn classify_risk(op: &str, target: Option<&str>, extra: &[String]) -> Option<Ris
             advice: format!("建议检查 WHERE / JOIN 条件列是否在 {tbl} 上建立了合适的索引，或避免在索引列上套用函数。"),
         });
     }
-    if upper == "INDEX" || upper.contains("INDEX FULL SCAN") || upper.contains("INDEX FAST FULL SCAN") {
+    if upper == "INDEX"
+        || upper.contains("INDEX FULL SCAN")
+        || upper.contains("INDEX FAST FULL SCAN")
+        || upper == "INDEX SCAN"
+        || upper.starts_with("INDEX SCAN(")
+    {
         return Some(RiskAlert {
             tone: "warning",
             badge: "全索引扫描",
@@ -467,7 +474,106 @@ fn parse_tabular_result(columns: &[String], rows: &[Vec<String>]) -> Option<Vec<
         return if nodes.is_empty() { None } else { Some(nodes) };
     }
 
+    // 3. SQL Server SET STATISTICS PROFILE (`Rows`, `Executes`, `StmtText`, `PhysicalOp`, `EstimateRows`, `TotalSubtreeCost`)
+    if let (Some(i_stmt), Some(i_phys)) = (col_idx("stmttext"), col_idx("physicalop")) {
+        let i_rows = col_idx("rows");
+        let i_est = col_idx("estimaterows");
+        let i_cost = col_idx("totalsubtreecost");
+        let i_exec = col_idx("executes");
+        let mut nodes = Vec::new();
+        for row in rows {
+            let stmt_text = row.get(i_stmt).map(String::as_str).unwrap_or("");
+            let phys = row.get(i_phys).map(|s| s.trim()).unwrap_or("");
+            if phys.is_empty() && !stmt_text.contains("|--") {
+                continue;
+            }
+            let (depth, parsed_op, target, mut detail) = parse_mssql_stmt_line(stmt_text);
+            let op = if !phys.is_empty() { phys.to_string() } else { parsed_op };
+            let actual_rows = i_rows.and_then(|i| row.get(i)).and_then(|s| parse_number_token(s));
+            let est_rows = i_est.and_then(|i| row.get(i)).and_then(|s| parse_number_token(s));
+            let cost = i_cost.and_then(|i| row.get(i)).and_then(|s| parse_number_token(s));
+            if let Some(execs) = i_exec.and_then(|i| row.get(i)).map(|s| s.trim()).filter(|s| !s.is_empty() && *s != "1" && *s != "0") {
+                detail.push(format!("执行次数: {execs}"));
+            }
+            let risk = classify_risk(&op, target.as_deref(), &detail);
+            nodes.push(PlanNode {
+                depth,
+                operation: op,
+                target,
+                cost,
+                actual_ms: None,
+                rows: actual_rows.or(est_rows),
+                detail,
+                risk,
+            });
+        }
+        return if nodes.is_empty() { None } else { Some(nodes) };
+    }
+
     None
+}
+
+fn extract_mssql_clause(text: &str, prefix: &str) -> Option<String> {
+    let start = text.find(prefix)? + prefix.len();
+    let rest = &text[start..];
+    let mut depth = 0usize;
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    return Some(rest[..idx].trim().to_string());
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_mssql_stmt_line(line: &str) -> (usize, String, Option<String>, Vec<String>) {
+    let marker = line.find("|--");
+    let (depth, body) = match marker {
+        Some(pos) => ((pos / 5).saturating_add(1), line[pos + 3..].trim()),
+        None => (0, line.trim()),
+    };
+    let op = body.split('(').next().unwrap_or(body).trim().to_string();
+    let target = extract_mssql_clause(body, "OBJECT:(").map(|obj| {
+        obj.split(" AS ")
+            .next()
+            .unwrap_or(&obj)
+            .replace('[', "")
+            .replace(']', "")
+            .trim()
+            .to_string()
+    });
+    let mut detail = Vec::new();
+    for (key, label) in [("SEEK:(", "索引查找"), ("WHERE:(", "过滤条件"), ("HASH:(", "哈希键"), ("ORDER BY:(", "排序键")] {
+        if let Some(clause) = extract_mssql_clause(body, key) {
+            detail.push(format!("{label}: {clause}"));
+        }
+    }
+    (depth, op, target, detail)
+}
+
+fn parse_mssql_showplan_text(lines: &[String]) -> Option<Vec<PlanNode>> {
+    if !lines.iter().any(|l| l.contains("|--")) {
+        return None;
+    }
+    let mut nodes = Vec::new();
+    for line in lines {
+        if !line.contains("|--") {
+            continue;
+        }
+        let (depth, op, target, detail) = parse_mssql_stmt_line(line);
+        if op.is_empty() {
+            continue;
+        }
+        let risk = classify_risk(&op, target.as_deref(), &detail);
+        nodes.push(PlanNode { depth, operation: op, target, cost: None, actual_ms: None, rows: None, detail, risk });
+    }
+    if nodes.is_empty() { None } else { Some(nodes) }
 }
 
 fn parse_plan_lines(lines: &[String]) -> Vec<PlanNode> {
@@ -476,6 +582,9 @@ fn parse_plan_lines(lines: &[String]) -> Vec<PlanNode> {
         return nodes;
     }
     if let Some(nodes) = parse_oracle_xplan(lines) {
+        return nodes;
+    }
+    if let Some(nodes) = parse_mssql_showplan_text(lines) {
         return nodes;
     }
     if let Some(nodes) = parse_pg_text_plan(lines) {
@@ -792,5 +901,40 @@ mod tests {
         assert_eq!(sqlite_nodes.len(), 2);
         assert_eq!(sqlite_nodes[0].risk.as_ref().unwrap().badge, "全表扫描");
         assert_eq!(sqlite_nodes[1].risk.as_ref().unwrap().badge, "临时排序/临时表");
+    }
+
+    #[test]
+    fn parses_mssql_showplan_text_and_statistics_profile() {
+        let showplan: Vec<String> = [
+            "  |--Hash Match(Inner Join, HASH:([d].[id])=([e].[dept_id]))",
+            "       |--Clustered Index Scan(OBJECT:([app].[dbo].[departments].[PK_dept] AS [d]))",
+            "       |--Table Scan(OBJECT:([app].[dbo].[employees] AS [e]), WHERE:([e].[salary]>(5000)))",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let nodes = parse_mssql_showplan_text(&showplan).unwrap();
+        assert_eq!(nodes.len(), 3);
+        assert!(nodes[1].depth > nodes[0].depth);
+        assert_eq!(nodes[2].operation, "Table Scan");
+        assert_eq!(nodes[2].target.as_deref(), Some("app.dbo.employees"));
+        assert_eq!(nodes[2].risk.as_ref().unwrap().badge, "全表扫描");
+
+        let profile = parse_tabular_result(
+            &["Rows".into(), "Executes".into(), "StmtText".into(), "PhysicalOp".into(), "EstimateRows".into(), "TotalSubtreeCost".into()],
+            &[vec![
+                "500".into(),
+                "1".into(),
+                "  |--Table Scan(OBJECT:([dbo].[orders]))".into(),
+                "Table Scan".into(),
+                "480".into(),
+                "0.15".into(),
+            ]],
+        )
+        .unwrap();
+        assert_eq!(profile.len(), 1);
+        assert_eq!(profile[0].rows, Some(500.0));
+        assert_eq!(profile[0].cost, Some(0.15));
+        assert_eq!(profile[0].risk.as_ref().unwrap().badge, "全表扫描");
     }
 }
