@@ -2,7 +2,7 @@
   "id": "explain-visualizer",
   "name": "执行计划诊断 (Explain)",
   "description": "将 Oracle / PostgreSQL / MySQL / SQL Server / SQLite 的执行计划解析为可视化计划树、耗时/成本占比条，并自动标记全表扫描与临时排序风险",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "apiVersion": "0.1.0",
   "executable": "docklet-ext-explain",
   "commands": [
